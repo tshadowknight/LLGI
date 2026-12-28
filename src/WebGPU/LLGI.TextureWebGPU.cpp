@@ -622,7 +622,10 @@ bool TextureWebGPU::GetData(std::vector<uint8_t>& data)
 		const double waitStart = emscripten_get_now();
 		while (!state->Completed.load(std::memory_order_acquire))
 		{
-			emscripten_sleep(1);
+			if (!YieldToBrowser())
+			{
+				break;
+			}
 			if (emscripten_get_now() - waitStart > 5000.0)
 			{
 				break;

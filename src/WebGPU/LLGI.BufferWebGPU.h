@@ -19,9 +19,12 @@ class BufferWebGPU : public Buffer
 	int32_t size_ = 0;
 	int32_t allocatedSize_ = 0;
 	int32_t offset_ = 0;
+	uint8_t* sliceMemory_ = nullptr;
 
 public:
 	bool Initialize(wgpu::Device& device, const BufferUsageType usage, const int32_t size, wgpu::Instance instance = nullptr);
+	// Refers to a part of a larger buffer. Writes go to sliceMemory, whose owner uploads it.
+	void InitializeSlice(const wgpu::Buffer& buffer, uint8_t* sliceMemory, int32_t offset, int32_t size, int32_t alignedSize);
 	void* Lock() override;
 	void* Lock(int32_t offset, int32_t size) override;
 	void Unlock() override;

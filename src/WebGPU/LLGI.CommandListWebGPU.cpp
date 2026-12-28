@@ -46,75 +46,158 @@ bool NeedsTextureSampler(TextureWebGPU* texture)
 }
 } // namespace
 
-bool CommandListWebGPU::Equals(const std::vector<BindGroupEntryKey>& lhs, const std::vector<BindGroupEntryKey>& rhs)
+void CommandListWebGPU::ResetBoundRenderState()
 {
-	if (lhs.size() != rhs.size())
+	for (auto& bound : boundRenderBindGroups_)
 	{
-		return false;
+		bound.bindGroup = nullptr;
+	}
+	boundRenderPipeline_ = nullptr;
+}
+
+void CommandListWebGPU::ResetBoundComputeState()
+{
+	for (auto& bound : boundComputeBindGroups_)
+	{
+		bound.bindGroup = nullptr;
+	}
+}
+
+void CommandListWebGPU::RemoveUnusedBindGroups()
+{
+	constexpr uint64_t Interval = 64;
+	constexpr uint64_t MaxUnusedFrames = 120;
+
+	frame_++;
+	if (frame_ % Interval != 0)
+	{
+		return;
 	}
 
-	for (size_t i = 0; i < lhs.size(); i++)
+	for (auto it = bindGroupCache_.begin(); it != bindGroupCache_.end();)
 	{
-		if (lhs[i].binding != rhs[i].binding || lhs[i].resource != rhs[i].resource || lhs[i].offset != rhs[i].offset ||
-			lhs[i].size != rhs[i].size || lhs[i].wrapMode != rhs[i].wrapMode || lhs[i].minMagFilter != rhs[i].minMagFilter)
+		it = frame_ - it->second.lastUsedFrame > MaxUnusedFrames ? bindGroupCache_.erase(it) : std::next(it);
+	}
+}
+
+const wgpu::BindGroup& CommandListWebGPU::GetOrCreateBindGroup(const wgpu::BindGroupLayout& layout,
+															   const std::vector<wgpu::BindGroupEntry>& entries)
+{
+	size_t hash = 0;
+	const auto combine = [&hash](size_t value) { hash ^= value + 0x9e3779b9 + (hash << 6) + (hash >> 2); };
+	combine(reinterpret_cast<size_t>(layout.Get()));
+	for (const auto& e : entries)
+	{
+		combine(e.binding);
+		combine(reinterpret_cast<size_t>(e.buffer.Get()));
+		combine(static_cast<size_t>(e.offset));
+		combine(static_cast<size_t>(e.size));
+		combine(reinterpret_cast<size_t>(e.textureView.Get()));
+		combine(reinterpret_cast<size_t>(e.sampler.Get()));
+	}
+
+	const auto range = bindGroupCache_.equal_range(hash);
+	for (auto it = range.first; it != range.second; ++it)
+	{
+		auto& cached = it->second;
+		if (cached.layout.Get() == layout.Get() &&
+			std::equal(cached.entries.begin(),
+					   cached.entries.end(),
+					   entries.begin(),
+					   entries.end(),
+					   [](const wgpu::BindGroupEntry& lhs, const wgpu::BindGroupEntry& rhs)
+					   {
+						   return lhs.binding == rhs.binding && lhs.buffer.Get() == rhs.buffer.Get() && lhs.offset == rhs.offset &&
+								  lhs.size == rhs.size && lhs.textureView.Get() == rhs.textureView.Get() &&
+								  lhs.sampler.Get() == rhs.sampler.Get();
+					   }))
 		{
-			return false;
+			cached.lastUsedFrame = frame_;
+			return cached.bindGroup;
 		}
 	}
 
+	wgpu::BindGroupDescriptor desc{};
+	desc.layout = layout;
+	desc.entries = entries.data();
+	desc.entryCount = entries.size();
+
+	CachedBindGroup created;
+	created.layout = layout;
+	created.entries = entries;
+	created.bindGroup = device_.CreateBindGroup(&desc);
+	created.lastUsedFrame = frame_;
+	return bindGroupCache_.emplace(hash, std::move(created))->second.bindGroup;
+}
+
+void CommandListWebGPU::CollectConstantBufferEntries(PipelineStateWebGPU* pipeline)
+{
+	for (auto& entries : bindGroupEntries_)
+	{
+		entries.clear();
+	}
+	dynamicOffsets_.clear();
+
+	for (size_t unit_ind = 0; unit_ind < constantBuffers_.size(); unit_ind++)
+	{
+		auto cb = static_cast<BufferWebGPU*>(constantBuffers_[unit_ind]);
+		if (cb == nullptr || !pipeline->HasBinding(0, static_cast<uint32_t>(unit_ind), ShaderResourceType::UniformBuffer))
+		{
+			continue;
+		}
+
+		wgpu::BindGroupEntry entry = {};
+		entry.binding = static_cast<uint32_t>(unit_ind);
+		entry.buffer = cb->GetBuffer();
+		entry.size = cb->GetAllocatedSize() - cb->GetOffset();
+		if (pipeline->UsesDynamicUniformOffsets())
+		{
+			dynamicOffsets_.push_back(static_cast<uint32_t>(cb->GetOffset()));
+		}
+		else
+		{
+			entry.offset = cb->GetOffset();
+		}
+		bindGroupEntries_[0].push_back(entry);
+	}
+}
+
+bool CommandListWebGPU::UpdateBound(BoundBindGroup& bound, const wgpu::BindGroup& bindGroup, const std::vector<uint32_t>& dynamicOffsets)
+{
+	if (bound.bindGroup == bindGroup.Get() && bound.dynamicOffsets == dynamicOffsets)
+	{
+		return false;
+	}
+	bound.bindGroup = bindGroup.Get();
+	bound.dynamicOffsets = dynamicOffsets;
 	return true;
 }
 
-void CommandListWebGPU::ResetRenderBindGroupCaches()
+void CommandListWebGPU::SetBindGroups(PipelineStateWebGPU* pipeline, bool isCompute)
 {
-	for (auto& cache : renderBindGroupCaches_)
+	static const std::vector<uint32_t> noOffsets;
+
+	for (uint32_t i = 0; i < static_cast<uint32_t>(bindGroupEntries_.size()); i++)
 	{
-		cache.pipeline = nullptr;
-		cache.entries.clear();
-		cache.bindGroup = nullptr;
+		if (bindGroupEntries_[i].empty())
+		{
+			continue;
+		}
+
+		const auto& bindGroup = GetOrCreateBindGroup(pipeline->GetBindGroupLayout(i), bindGroupEntries_[i]);
+		const auto& offsets = i == 0 ? dynamicOffsets_ : noOffsets;
+		if (isCompute)
+		{
+			if (UpdateBound(boundComputeBindGroups_[i], bindGroup, offsets))
+			{
+				computePassEncorder_.SetBindGroup(i, bindGroup, offsets.size(), offsets.data());
+			}
+		}
+		else if (UpdateBound(boundRenderBindGroups_[i], bindGroup, offsets))
+		{
+			renderPassEncorder_.SetBindGroup(i, bindGroup, offsets.size(), offsets.data());
+		}
 	}
-}
-
-void CommandListWebGPU::ResetComputeBindGroupCaches()
-{
-	for (auto& cache : computeBindGroupCaches_)
-	{
-		cache.pipeline = nullptr;
-		cache.entries.clear();
-		cache.bindGroup = nullptr;
-	}
-}
-
-void CommandListWebGPU::SetRenderBindGroup(uint32_t index,
-										   const void* pipeline,
-										   const std::vector<BindGroupEntryKey>& entries,
-										   const wgpu::BindGroupDescriptor& desc)
-{
-	auto& cache = renderBindGroupCaches_[index];
-	if (cache.bindGroup == nullptr || cache.pipeline != pipeline || !Equals(cache.entries, entries))
-	{
-		cache.pipeline = pipeline;
-		cache.entries = entries;
-		cache.bindGroup = device_.CreateBindGroup(&desc);
-	}
-
-	renderPassEncorder_.SetBindGroup(index, cache.bindGroup);
-}
-
-void CommandListWebGPU::SetComputeBindGroup(uint32_t index,
-											const void* pipeline,
-											const std::vector<BindGroupEntryKey>& entries,
-											const wgpu::BindGroupDescriptor& desc)
-{
-	auto& cache = computeBindGroupCaches_[index];
-	if (cache.bindGroup == nullptr || cache.pipeline != pipeline || !Equals(cache.entries, entries))
-	{
-		cache.pipeline = pipeline;
-		cache.entries = entries;
-		cache.bindGroup = device_.CreateBindGroup(&desc);
-	}
-
-	computePassEncorder_.SetBindGroup(index, cache.bindGroup);
 }
 
 bool CommandListWebGPU::PrepareStandaloneCommand(const char* commandName)
@@ -183,10 +266,11 @@ CommandListWebGPU::CommandListWebGPU(wgpu::Device device) : device_(device)
 
 void CommandListWebGPU::Begin()
 {
+	RemoveUnusedBindGroups();
 	wgpu::CommandEncoderDescriptor desc = {};
 	commandEncorder_ = device_.CreateCommandEncoder(&desc);
-	ResetRenderBindGroupCaches();
-	ResetComputeBindGroupCaches();
+	ResetBoundRenderState();
+	ResetBoundComputeState();
 
 	CommandList::Begin();
 }
@@ -199,10 +283,11 @@ bool CommandListWebGPU::BeginWithPlatform(void* platformContextPtr)
 		return true;
 	}
 
+	RemoveUnusedBindGroups();
 	commandBuffer_ = nullptr;
 	commandEncorder_ = wgpu::CommandEncoder::Acquire(reinterpret_cast<WGPUCommandEncoder>(platformContextPtr));
-	ResetRenderBindGroupCaches();
-	ResetComputeBindGroupCaches();
+	ResetBoundRenderState();
+	ResetBoundComputeState();
 
 	return CommandList::BeginWithPlatform(platformContextPtr);
 }
@@ -240,7 +325,7 @@ void CommandListWebGPU::BeginRenderPass(RenderPass* renderPass)
 	const auto& desc = rp->GetDescriptor();
 
 	renderPassEncorder_ = commandEncorder_.BeginRenderPass(&desc);
-	ResetRenderBindGroupCaches();
+	ResetBoundRenderState();
 	renderPassEncorder_.SetViewport(
 		0.0f, 0.0f, static_cast<float>(rp->GetScreenSize().X), static_cast<float>(rp->GetScreenSize().Y), 0.0f, 1.0f);
 
@@ -266,7 +351,7 @@ bool CommandListWebGPU::BeginRenderPassWithPlatformPtr(void* platformPtr)
 
 	EndComputePass();
 	renderPassEncorder_ = wgpu::RenderPassEncoder::Acquire(reinterpret_cast<WGPURenderPassEncoder>(platformPtr));
-	ResetRenderBindGroupCaches();
+	ResetBoundRenderState();
 
 	return CommandList::BeginRenderPassWithPlatformPtr(platformPtr);
 }
@@ -291,7 +376,7 @@ void CommandListWebGPU::BeginComputePass()
 
 	wgpu::ComputePassDescriptor desc{};
 	computePassEncorder_ = commandEncorder_.BeginComputePass(&desc);
-	ResetComputeBindGroupCaches();
+	ResetBoundComputeState();
 }
 
 void CommandListWebGPU::EndComputePass()
@@ -336,50 +421,16 @@ void CommandListWebGPU::Draw(int32_t primitiveCount, int32_t instanceCount)
 		renderPassEncorder_.SetIndexBuffer(ib->GetBuffer(), format, bib.offset, ib->GetSize() - bib.offset);
 	}
 
-	if (pip != nullptr && isPipDirtied)
+	if (pip != nullptr && isPipDirtied && pip != boundRenderPipeline_)
 	{
+		boundRenderPipeline_ = pip;
 		renderPassEncorder_.SetPipeline(pip->GetRenderPipeline());
 		renderPassEncorder_.SetStencilReference(pip->StencilRef);
 	}
 
-	std::vector<wgpu::BindGroupEntry> constantBindGroupEntries;
-	std::vector<BindGroupEntryKey> constantBindGroupEntryKeys;
-
-	for (size_t unit_ind = 0; unit_ind < constantBuffers_.size(); unit_ind++)
-	{
-		auto cb = static_cast<BufferWebGPU*>(constantBuffers_[unit_ind]);
-		if (cb == nullptr)
-		{
-			continue;
-		}
-		if (!pip->HasBinding(0, static_cast<uint32_t>(unit_ind), ShaderResourceType::UniformBuffer))
-		{
-			continue;
-		}
-
-		wgpu::BindGroupEntry entry = {};
-		entry.binding = static_cast<uint32_t>(unit_ind);
-		entry.buffer = cb->GetBuffer();
-		entry.size = cb->GetAllocatedSize() - cb->GetOffset();
-		entry.offset = cb->GetOffset();
-		constantBindGroupEntries.push_back(entry);
-		constantBindGroupEntryKeys.push_back(
-			{static_cast<uint32_t>(unit_ind), cb, static_cast<uint64_t>(entry.offset), static_cast<uint64_t>(entry.size), 0, 0});
-	}
-
-	if (!constantBindGroupEntries.empty())
-	{
-		wgpu::BindGroupDescriptor constantBindGroupDesc = {};
-		constantBindGroupDesc.layout = pip->GetRenderPipeline().GetBindGroupLayout(0);
-		constantBindGroupDesc.entries = constantBindGroupEntries.data();
-		constantBindGroupDesc.entryCount = constantBindGroupEntries.size();
-		SetRenderBindGroup(0, pip, constantBindGroupEntryKeys, constantBindGroupDesc);
-	}
-
-	std::vector<wgpu::BindGroupEntry> textureGroupEntries;
-	std::vector<wgpu::BindGroupEntry> samplerGroupEntries;
-	std::vector<BindGroupEntryKey> textureGroupEntryKeys;
-	std::vector<BindGroupEntryKey> samplerGroupEntryKeys;
+	CollectConstantBufferEntries(pip);
+	auto& textureGroupEntries = bindGroupEntries_[1];
+	auto& samplerGroupEntries = bindGroupEntries_[2];
 
 	for (int unit_ind = 0; unit_ind < static_cast<int32_t>(currentTextures_.size()); unit_ind++)
 	{
@@ -394,8 +445,6 @@ void CommandListWebGPU::Draw(int32_t primitiveCount, int32_t instanceCount)
 		textureEntry.binding = unit_ind;
 		textureEntry.textureView = texture != nullptr ? texture->GetTextureView() : fallbackTextureView_;
 		textureGroupEntries.push_back(textureEntry);
-		textureGroupEntryKeys.push_back(
-			{static_cast<uint32_t>(unit_ind), texture, 0, 0, static_cast<int32_t>(wm), static_cast<int32_t>(mm)});
 
 		wgpu::BindGroupEntry samplerEntry = {};
 		if (NeedsTextureSampler(texture))
@@ -407,7 +456,6 @@ void CommandListWebGPU::Draw(int32_t primitiveCount, int32_t instanceCount)
 			samplerEntry.binding = unit_ind;
 			samplerEntry.sampler = samplers_[wm][mm];
 			samplerGroupEntries.push_back(samplerEntry);
-			samplerGroupEntryKeys.push_back({static_cast<uint32_t>(unit_ind), nullptr, 0, 0, wm, mm});
 		}
 	}
 
@@ -430,31 +478,9 @@ void CommandListWebGPU::Draw(int32_t primitiveCount, int32_t instanceCount)
 		bufferEntry.offset = buffer->GetOffset();
 		bufferEntry.size = buffer->GetSize();
 		textureGroupEntries.push_back(bufferEntry);
-		textureGroupEntryKeys.push_back({static_cast<uint32_t>(unit_ind),
-										 buffer,
-										 static_cast<uint64_t>(bufferEntry.offset),
-										 static_cast<uint64_t>(bufferEntry.size),
-										 0,
-										 0});
 	}
 
-	if (!textureGroupEntries.empty())
-	{
-		wgpu::BindGroupDescriptor textureBindGroupDesc = {};
-		textureBindGroupDesc.layout = pip->GetRenderPipeline().GetBindGroupLayout(1);
-		textureBindGroupDesc.entries = textureGroupEntries.data();
-		textureBindGroupDesc.entryCount = textureGroupEntries.size();
-		SetRenderBindGroup(1, pip, textureGroupEntryKeys, textureBindGroupDesc);
-	}
-
-	if (!samplerGroupEntries.empty())
-	{
-		wgpu::BindGroupDescriptor samplerBindGroupDesc = {};
-		samplerBindGroupDesc.layout = pip->GetRenderPipeline().GetBindGroupLayout(2);
-		samplerBindGroupDesc.entries = samplerGroupEntries.data();
-		samplerBindGroupDesc.entryCount = samplerGroupEntries.size();
-		SetRenderBindGroup(2, pip, samplerGroupEntryKeys, samplerBindGroupDesc);
-	}
+	SetBindGroups(pip, false);
 
 	int indexPerPrim = 0;
 
@@ -502,43 +528,9 @@ void CommandListWebGPU::Dispatch(int32_t groupX, int32_t groupY, int32_t groupZ,
 		computePassEncorder_.SetPipeline(pip->GetComputePipeline());
 	}
 
-	std::vector<wgpu::BindGroupEntry> constantBindGroupEntries;
-	std::vector<BindGroupEntryKey> constantBindGroupEntryKeys;
-	for (size_t unit_ind = 0; unit_ind < constantBuffers_.size(); unit_ind++)
-	{
-		auto cb = static_cast<BufferWebGPU*>(constantBuffers_[unit_ind]);
-		if (cb == nullptr)
-		{
-			continue;
-		}
-		if (!pip->HasBinding(0, static_cast<uint32_t>(unit_ind), ShaderResourceType::UniformBuffer))
-		{
-			continue;
-		}
-
-		wgpu::BindGroupEntry entry{};
-		entry.binding = static_cast<uint32_t>(unit_ind);
-		entry.buffer = cb->GetBuffer();
-		entry.size = cb->GetAllocatedSize() - cb->GetOffset();
-		entry.offset = cb->GetOffset();
-		constantBindGroupEntries.push_back(entry);
-		constantBindGroupEntryKeys.push_back(
-			{static_cast<uint32_t>(unit_ind), cb, static_cast<uint64_t>(entry.offset), static_cast<uint64_t>(entry.size), 0, 0});
-	}
-
-	if (!constantBindGroupEntries.empty())
-	{
-		wgpu::BindGroupDescriptor desc{};
-		desc.layout = pip->GetComputePipeline().GetBindGroupLayout(0);
-		desc.entries = constantBindGroupEntries.data();
-		desc.entryCount = constantBindGroupEntries.size();
-		SetComputeBindGroup(0, pip, constantBindGroupEntryKeys, desc);
-	}
-
-	std::vector<wgpu::BindGroupEntry> textureGroupEntries;
-	std::vector<wgpu::BindGroupEntry> samplerAndBufferGroupEntries;
-	std::vector<BindGroupEntryKey> textureGroupEntryKeys;
-	std::vector<BindGroupEntryKey> samplerAndBufferGroupEntryKeys;
+	CollectConstantBufferEntries(pip);
+	auto& textureGroupEntries = bindGroupEntries_[1];
+	auto& samplerAndBufferGroupEntries = bindGroupEntries_[2];
 
 	for (int unit_ind = 0; unit_ind < static_cast<int32_t>(currentTextures_.size()); unit_ind++)
 	{
@@ -556,8 +548,6 @@ void CommandListWebGPU::Dispatch(int32_t groupX, int32_t groupY, int32_t groupZ,
 		textureEntry.binding = unit_ind;
 		textureEntry.textureView = texture != nullptr ? texture->GetTextureView() : fallbackTextureView_;
 		textureGroupEntries.push_back(textureEntry);
-		textureGroupEntryKeys.push_back(
-			{static_cast<uint32_t>(unit_ind), texture, 0, 0, static_cast<int32_t>(wm), static_cast<int32_t>(mm)});
 
 		if (NeedsTextureSampler(texture))
 		{
@@ -569,7 +559,6 @@ void CommandListWebGPU::Dispatch(int32_t groupX, int32_t groupY, int32_t groupZ,
 			samplerEntry.binding = unit_ind;
 			samplerEntry.sampler = samplers_[wm][mm];
 			samplerAndBufferGroupEntries.push_back(samplerEntry);
-			samplerAndBufferGroupEntryKeys.push_back({static_cast<uint32_t>(unit_ind), nullptr, 0, 0, wm, mm});
 		}
 	}
 
@@ -592,27 +581,9 @@ void CommandListWebGPU::Dispatch(int32_t groupX, int32_t groupY, int32_t groupZ,
 		entry.offset = buffer->GetOffset();
 		entry.size = buffer->GetSize();
 		samplerAndBufferGroupEntries.push_back(entry);
-		samplerAndBufferGroupEntryKeys.push_back(
-			{static_cast<uint32_t>(unit_ind), buffer, static_cast<uint64_t>(entry.offset), static_cast<uint64_t>(entry.size), 0, 0});
 	}
 
-	if (!textureGroupEntries.empty())
-	{
-		wgpu::BindGroupDescriptor desc{};
-		desc.layout = pip->GetComputePipeline().GetBindGroupLayout(1);
-		desc.entries = textureGroupEntries.data();
-		desc.entryCount = textureGroupEntries.size();
-		SetComputeBindGroup(1, pip, textureGroupEntryKeys, desc);
-	}
-
-	if (!samplerAndBufferGroupEntries.empty())
-	{
-		wgpu::BindGroupDescriptor desc{};
-		desc.layout = pip->GetComputePipeline().GetBindGroupLayout(2);
-		desc.entries = samplerAndBufferGroupEntries.data();
-		desc.entryCount = samplerAndBufferGroupEntries.size();
-		SetComputeBindGroup(2, pip, samplerAndBufferGroupEntryKeys, desc);
-	}
+	SetBindGroups(pip, true);
 
 	computePassEncorder_.DispatchWorkgroups(groupX, groupY, groupZ);
 	CommandList::Dispatch(groupX, groupY, groupZ, threadX, threadY, threadZ);
@@ -692,6 +663,9 @@ void CommandListWebGPU::CopyBuffer(Buffer* src, Buffer* dst)
 
 void CommandListWebGPU::WaitUntilCompleted()
 {
+#if defined(LLGI_WEBGPU_NO_BLOCKING_WAIT)
+	return;
+#endif
 	if (device_ == nullptr)
 	{
 		return;
@@ -719,7 +693,10 @@ void CommandListWebGPU::WaitUntilCompleted()
 	const double waitStart = emscripten_get_now();
 	while (!state->Completed.load(std::memory_order_acquire))
 	{
-		emscripten_sleep(1);
+		if (!YieldToBrowser())
+		{
+			break;
+		}
 		if (emscripten_get_now() - waitStart > 5000.0)
 		{
 			break;

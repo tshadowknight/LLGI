@@ -32,6 +32,9 @@ public:
 
 	wgpu::RenderPipeline GetRenderPipeline() { return renderPipeline_; }
 	wgpu::ComputePipeline GetComputePipeline() { return computePipeline_; }
+	// Uniform buffers use dynamic offsets only when the layout was made from reflection.
+	bool UsesDynamicUniformOffsets() const { return hasBindingReflection_; }
+	const wgpu::BindGroupLayout& GetBindGroupLayout(uint32_t group);
 	bool HasBinding(uint32_t group, uint32_t binding) const;
 	bool HasBinding(uint32_t group, uint32_t binding, ShaderResourceType resourceType) const;
 	bool HasBinding(uint32_t group, uint32_t binding, ShaderResourceType resourceType, ShaderResourceAccess access) const;

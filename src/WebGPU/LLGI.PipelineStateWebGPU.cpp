@@ -18,7 +18,7 @@ bool BuildBindGroupLayoutEntry(const ShaderBindingWebGPU& binding, wgpu::ShaderS
 	{
 	case ShaderResourceType::UniformBuffer:
 		entry.buffer.type = wgpu::BufferBindingType::Uniform;
-		entry.buffer.hasDynamicOffset = false;
+		entry.buffer.hasDynamicOffset = true;
 		entry.buffer.minBindingSize = 0;
 		return true;
 	case ShaderResourceType::StorageBuffer:
@@ -135,6 +135,16 @@ void PipelineStateWebGPU::SetShader(ShaderStageType stage, Shader* shader)
 	SafeAddRef(shader);
 	SafeRelease(shaders_[static_cast<int>(stage)]);
 	shaders_[static_cast<int>(stage)] = shader;
+}
+
+const wgpu::BindGroupLayout& PipelineStateWebGPU::GetBindGroupLayout(uint32_t group)
+{
+	auto& layout = bindGroupLayouts_[group];
+	if (layout == nullptr)
+	{
+		layout = computePipeline_ != nullptr ? computePipeline_.GetBindGroupLayout(group) : renderPipeline_.GetBindGroupLayout(group);
+	}
+	return layout;
 }
 
 bool PipelineStateWebGPU::HasBinding(uint32_t group, uint32_t binding) const

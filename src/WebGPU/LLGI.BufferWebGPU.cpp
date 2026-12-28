@@ -72,10 +72,25 @@ bool BufferWebGPU::Initialize(wgpu::Device& device, const BufferUsageType usage,
 	return buffer_ != nullptr;
 }
 
+void BufferWebGPU::InitializeSlice(const wgpu::Buffer& buffer, uint8_t* sliceMemory, int32_t offset, int32_t size, int32_t alignedSize)
+{
+	buffer_ = buffer;
+	sliceMemory_ = sliceMemory;
+	offset_ = offset;
+	size_ = size;
+	allocatedSize_ = offset + alignedSize;
+	usage_ = BufferUsageType::Constant | BufferUsageType::MapWrite;
+}
+
 void* BufferWebGPU::Lock() { return Lock(0, GetSize()); }
 
 void* BufferWebGPU::Lock(int32_t offset, int32_t size)
 {
+	if (sliceMemory_ != nullptr)
+	{
+		return sliceMemory_ + offset;
+	}
+
 	lockedOffset_ = offset;
 	lockedSize_ = size;
 
@@ -106,7 +121,10 @@ void* BufferWebGPU::Lock(int32_t offset, int32_t size)
 			const double waitStart = emscripten_get_now();
 			while (!state->Completed.load(std::memory_order_acquire))
 			{
-				emscripten_sleep(1);
+				if (!YieldToBrowser())
+				{
+					break;
+				}
 				if (emscripten_get_now() - waitStart > 5000.0)
 				{
 					break;
@@ -137,6 +155,11 @@ void* BufferWebGPU::Lock(int32_t offset, int32_t size)
 
 void BufferWebGPU::Unlock()
 {
+	if (sliceMemory_ != nullptr)
+	{
+		return;
+	}
+
 	if (lockedBuffer_.empty())
 	{
 		if (BitwiseContains(usage_, BufferUsageType::MapRead))

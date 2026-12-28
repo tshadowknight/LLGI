@@ -5,8 +5,25 @@
 #include <webgpu/webgpu_cpp.h>
 #include "../LLGI.Base.h"
 
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#endif
+
 namespace LLGI
 {
+
+#if defined(__EMSCRIPTEN__)
+// Returns false when the build has no Asyncify, blocking is impossible then and the caller has to stop waiting.
+inline bool YieldToBrowser()
+{
+#if defined(LLGI_WEBGPU_NO_BLOCKING_WAIT)
+	return false;
+#else
+	emscripten_sleep(1);
+	return true;
+#endif
+}
+#endif
 
 wgpu::BlendOperation Convert(BlendEquationType type);
 

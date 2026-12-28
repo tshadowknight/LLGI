@@ -49,6 +49,9 @@ uint32_t GetFormatBytesPerPixel(TextureFormatType format)
 #if defined(__EMSCRIPTEN__)
 void WaitForQueue(wgpu::Queue& queue)
 {
+#if defined(LLGI_WEBGPU_NO_BLOCKING_WAIT)
+	return;
+#endif
 	auto state = std::make_shared<AsyncWaitState>();
 	queue.OnSubmittedWorkDone(wgpu::CallbackMode::AllowSpontaneous,
 							  [state](wgpu::QueueWorkDoneStatus status, wgpu::StringView)
@@ -60,7 +63,10 @@ void WaitForQueue(wgpu::Queue& queue)
 	const double waitStart = emscripten_get_now();
 	while (!state->Completed.load(std::memory_order_acquire))
 	{
-		emscripten_sleep(1);
+		if (!YieldToBrowser())
+		{
+			break;
+		}
 		if (emscripten_get_now() - waitStart > 5000.0)
 		{
 			break;
@@ -94,32 +100,115 @@ void WaitForQueue(wgpu::Instance& instance, wgpu::Queue& queue)
 #endif
 } // namespace
 
+// Constant buffers are sub-allocated from large chunks, which are uploaded at once when a command list is executed.
 class SingleFrameMemoryPoolWebGPU : public SingleFrameMemoryPool
 {
-	wgpu::Device device_;
+	static constexpr int32_t ChunkSize = 256 * 1024;
+	static constexpr int32_t OffsetAlignment = 256; // upper limit of minUniformBufferOffsetAlignment
 
-	Buffer* CreateBufferInternal(int32_t size) override
+	struct Chunk
 	{
-		auto obj = new BufferWebGPU();
-		if (!obj->Initialize(device_, BufferUsageType::Constant, size))
-		{
-			SafeRelease(obj);
-			return nullptr;
-		}
-		return obj;
+		wgpu::Buffer buffer;
+		std::vector<uint8_t> memory;
+		int32_t used = 0;
+		int32_t flushed = 0;
+	};
+
+	wgpu::Device device_;
+	std::vector<std::unique_ptr<Chunk>> chunks_;
+	size_t currentChunk_ = 0;
+
+	static std::vector<SingleFrameMemoryPoolWebGPU*>& GetPools()
+	{
+		static std::vector<SingleFrameMemoryPoolWebGPU*> pools;
+		return pools;
 	}
 
-	Buffer* ReinitializeBuffer(Buffer* cb, int32_t size) override
+	void Flush()
 	{
-		if (cb != nullptr && cb->GetSize() >= size)
+		for (auto& chunk : chunks_)
 		{
-			return cb;
+			if (chunk->used > chunk->flushed)
+			{
+				device_.GetQueue().WriteBuffer(
+					chunk->buffer, chunk->flushed, chunk->memory.data() + chunk->flushed, chunk->used - chunk->flushed);
+				chunk->flushed = chunk->used;
+			}
 		}
-		return CreateBufferInternal(size);
 	}
 
 public:
-	SingleFrameMemoryPoolWebGPU(wgpu::Device device, int32_t swapBufferCount) : SingleFrameMemoryPool(swapBufferCount), device_(device) {}
+	SingleFrameMemoryPoolWebGPU(wgpu::Device device, int32_t swapBufferCount) : SingleFrameMemoryPool(swapBufferCount), device_(device)
+	{
+		GetPools().push_back(this);
+	}
+
+	~SingleFrameMemoryPoolWebGPU() override
+	{
+		auto& pools = GetPools();
+		pools.erase(std::remove(pools.begin(), pools.end(), this), pools.end());
+	}
+
+	static void FlushAll(const wgpu::Device& device)
+	{
+		for (auto pool : GetPools())
+		{
+			if (pool->device_.Get() == device.Get())
+			{
+				pool->Flush();
+			}
+		}
+	}
+
+	void NewFrame() override
+	{
+		// Slices written but not executed yet would otherwise be lost.
+		Flush();
+		SingleFrameMemoryPool::NewFrame();
+		for (auto& chunk : chunks_)
+		{
+			chunk->used = 0;
+			chunk->flushed = 0;
+		}
+		currentChunk_ = 0;
+	}
+
+	Buffer* CreateConstantBuffer(int32_t size) override
+	{
+		if (size <= 0)
+		{
+			return nullptr;
+		}
+
+		const auto allocationSize = static_cast<int32_t>(AlignTo(size, OffsetAlignment));
+		while (currentChunk_ < chunks_.size() &&
+			   chunks_[currentChunk_]->used + allocationSize > static_cast<int32_t>(chunks_[currentChunk_]->memory.size()))
+		{
+			currentChunk_++;
+		}
+
+		if (currentChunk_ == chunks_.size())
+		{
+			auto chunk = std::make_unique<Chunk>();
+			chunk->memory.resize(std::max(ChunkSize, allocationSize));
+			wgpu::BufferDescriptor desc{};
+			desc.size = chunk->memory.size();
+			desc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+			chunk->buffer = device_.CreateBuffer(&desc);
+			if (chunk->buffer == nullptr)
+			{
+				return nullptr;
+			}
+			chunks_.push_back(std::move(chunk));
+		}
+
+		auto& chunk = *chunks_[currentChunk_];
+		auto obj = new BufferWebGPU();
+		obj->InitializeSlice(
+			chunk.buffer, chunk.memory.data() + chunk.used, chunk.used, size, static_cast<int32_t>(AlignTo(size, 16)));
+		chunk.used += allocationSize;
+		return obj;
+	}
 };
 
 GraphicsWebGPU::GraphicsWebGPU(wgpu::Device device) : device_(device) { queue_ = device.GetQueue(); }
@@ -133,6 +222,8 @@ void GraphicsWebGPU::SetWindowSize(const Vec2I& windowSize) {}
 
 void GraphicsWebGPU::Execute(CommandList* commandList)
 {
+	SingleFrameMemoryPoolWebGPU::FlushAll(device_);
+
 	auto commandListWgpu = static_cast<CommandListWebGPU*>(commandList);
 	auto cb = commandListWgpu->GetCommandBuffer();
 	queue_.Submit(1, &cb);
@@ -366,7 +457,10 @@ std::vector<uint8_t> GraphicsWebGPU::CaptureRenderTarget(Texture* renderTarget)
 		const double waitStart = emscripten_get_now();
 		while (!state->Completed.load(std::memory_order_acquire))
 		{
-			emscripten_sleep(1);
+			if (!YieldToBrowser())
+			{
+				break;
+			}
 			if (emscripten_get_now() - waitStart > 5000.0)
 			{
 				break;

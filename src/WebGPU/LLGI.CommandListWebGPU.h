@@ -4,28 +4,29 @@
 #include "LLGI.BaseWebGPU.h"
 #include <array>
 #include <atomic>
+#include <unordered_map>
 #include <vector>
 
 namespace LLGI
 {
 
+class PipelineStateWebGPU;
+
 class CommandListWebGPU : public CommandList
 {
-	struct BindGroupEntryKey
+	struct CachedBindGroup
 	{
-		uint32_t binding = 0;
-		const void* resource = nullptr;
-		uint64_t offset = 0;
-		uint64_t size = 0;
-		int32_t wrapMode = 0;
-		int32_t minMagFilter = 0;
+		wgpu::BindGroupLayout layout;
+		// Holds references, so the handles used for comparison cannot be recycled while cached.
+		std::vector<wgpu::BindGroupEntry> entries;
+		wgpu::BindGroup bindGroup;
+		uint64_t lastUsedFrame = 0;
 	};
 
-	struct BindGroupCache
+	struct BoundBindGroup
 	{
-		const void* pipeline = nullptr;
-		std::vector<BindGroupEntryKey> entries;
-		wgpu::BindGroup bindGroup = nullptr;
+		WGPUBindGroup bindGroup = nullptr;
+		std::vector<uint32_t> dynamicOffsets;
 	};
 
 	std::shared_ptr<std::atomic<int>> completion_;
@@ -37,16 +38,24 @@ class CommandListWebGPU : public CommandList
 	wgpu::Sampler samplers_[3][2];
 	wgpu::Texture fallbackTexture_;
 	wgpu::TextureView fallbackTextureView_;
-	std::array<BindGroupCache, 3> renderBindGroupCaches_;
-	std::array<BindGroupCache, 3> computeBindGroupCaches_;
+	std::unordered_multimap<size_t, CachedBindGroup> bindGroupCache_;
+	uint64_t frame_ = 0;
+	std::array<BoundBindGroup, 3> boundRenderBindGroups_;
+	std::array<BoundBindGroup, 3> boundComputeBindGroups_;
+	PipelineState* boundRenderPipeline_ = nullptr;
 
-	static bool Equals(const std::vector<BindGroupEntryKey>& lhs, const std::vector<BindGroupEntryKey>& rhs);
-	void ResetRenderBindGroupCaches();
-	void ResetComputeBindGroupCaches();
-	void SetRenderBindGroup(
-		uint32_t index, const void* pipeline, const std::vector<BindGroupEntryKey>& entries, const wgpu::BindGroupDescriptor& desc);
-	void SetComputeBindGroup(
-		uint32_t index, const void* pipeline, const std::vector<BindGroupEntryKey>& entries, const wgpu::BindGroupDescriptor& desc);
+	// reused to avoid allocations for each draw
+	std::array<std::vector<wgpu::BindGroupEntry>, 3> bindGroupEntries_;
+	std::vector<uint32_t> dynamicOffsets_;
+
+	void ResetBoundRenderState();
+	void ResetBoundComputeState();
+	void RemoveUnusedBindGroups();
+	const wgpu::BindGroup& GetOrCreateBindGroup(const wgpu::BindGroupLayout& layout, const std::vector<wgpu::BindGroupEntry>& entries);
+	void CollectConstantBufferEntries(PipelineStateWebGPU* pipeline);
+	// Returns false when the bind group is already bound with the same offsets.
+	static bool UpdateBound(BoundBindGroup& bound, const wgpu::BindGroup& bindGroup, const std::vector<uint32_t>& dynamicOffsets);
+	void SetBindGroups(PipelineStateWebGPU* pipeline, bool isCompute);
 	bool PrepareStandaloneCommand(const char* commandName);
 
 public:
